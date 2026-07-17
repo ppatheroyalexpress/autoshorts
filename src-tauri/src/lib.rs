@@ -538,6 +538,12 @@ fn render_flat_clip_for_candidate(
     let mut srt_path = None;
     let mut drawtext_filters = None;
 
+    // Check if caption burning is disabled
+    let enable_captions = std::env::var("enable_ffmpeg_burn_in_captions")
+        .unwrap_or_else(|_| "true".to_string())
+        .parse::<bool>()
+        .unwrap_or(true);
+
     let probe = media::probe_media(&project.source_path).ok();
     let cropped_width = if let Some(p) = &probe {
         let iw = p.width.unwrap_or(1920) as f64;
@@ -548,23 +554,25 @@ fn render_flat_clip_for_candidate(
         1080
     };
 
-    if let Ok(Some(transcript_record)) = state.db.latest_transcript(&project.id) {
-        if let Ok(normalized) = serde_json::from_str::<NormalizedTranscript>(&transcript_record.raw_json) {
-            let srt_content = generate_srt(&normalized.words, candidate.start_sec, candidate.end_sec);
-            let clip_srt_path = project_dir(&state, &project.id).join(format!("clip-{}.srt", candidate.id));
-            if std::fs::write(&clip_srt_path, srt_content).is_ok() {
-                srt_path = Some(clip_srt_path);
-            }
-            let style = project.caption_style.as_deref().unwrap_or("modern-box");
-            let drawtext = build_drawtext_filters(
-                &normalized.words,
-                candidate.start_sec,
-                candidate.end_sec,
-                cropped_width,
-                style,
-            );
-            if !drawtext.is_empty() {
-                drawtext_filters = Some(drawtext);
+    if enable_captions {
+        if let Ok(Some(transcript_record)) = state.db.latest_transcript(&project.id) {
+            if let Ok(normalized) = serde_json::from_str::<NormalizedTranscript>(&transcript_record.raw_json) {
+                let srt_content = generate_srt(&normalized.words, candidate.start_sec, candidate.end_sec);
+                let clip_srt_path = project_dir(&state, &project.id).join(format!("clip-{}.srt", candidate.id));
+                if std::fs::write(&clip_srt_path, srt_content).is_ok() {
+                    srt_path = Some(clip_srt_path);
+                }
+                let style = project.caption_style.as_deref().unwrap_or("modern-box");
+                let drawtext = build_drawtext_filters(
+                    &normalized.words,
+                    candidate.start_sec,
+                    candidate.end_sec,
+                    cropped_width,
+                    style,
+                );
+                if !drawtext.is_empty() {
+                    drawtext_filters = Some(drawtext);
+                }
             }
         }
     }
@@ -647,6 +655,58 @@ fn rename_project(
     state.db.rename_project(&project_id, &name).map_err(to_command_error)
 }
 
+#[tauri::command]
+fn export_capcut_project(
+    state: tauri::State<'_, AppState>,
+    project_id: String,
+) -> Result<String, String> {
+    let project = state.db.get_project(&project_id).map_err(to_command_error)?;
+    let candidates = state.db.list_candidates(&project_id).map_err(to_command_error)?;
+    
+    let capcut_dir = documents_project_dir(&project)?.join("CapCut_Export");
+    std::fs::create_dir_all(&capcut_dir).map_err(to_command_error)?;
+    
+    // Create metadata JSON for CapCut workflow
+    let capcut_metadata = serde_json::json!({
+        "project_name": project.name.unwrap_or_else(|| project_output_slug(&project)),
+        "source_video": project.source_path,
+        "total_duration": project.source_duration,
+        "clips": candidates.iter().map(|c| {
+            serde_json::json!({
+                "rank": c.rank,
+                "start_sec": c.start_sec,
+                "end_sec": c.end_sec,
+                "duration_sec": c.end_sec - c.start_sec,
+                "hook": c.hook,
+                "rationale": c.rationale,
+                "score": c.score,
+                "selected": c.selected
+            })
+        }).collect::<Vec<_>>()
+    });
+    
+    let metadata_path = capcut_dir.join("clips_metadata.json");
+    std::fs::write(&metadata_path, serde_json::to_string_pretty(&capcut_metadata).map_err(to_command_error)?)
+        .map_err(to_command_error)?;
+    
+    // Copy existing clips to CapCut folder if they exist
+    let clips_dir = documents_project_dir(&project)?.join("clips");
+    if clips_dir.exists() {
+        let capcut_clips_dir = capcut_dir.join("raw_clips");
+        std::fs::create_dir_all(&capcut_clips_dir).map_err(to_command_error)?;
+        
+        for entry in std::fs::read_dir(&clips_dir).map_err(to_command_error)? {
+            let entry = entry.map_err(to_command_error)?;
+            if entry.path().extension().and_then(|e| e.to_str()) == Some("mp4") {
+                let dest = capcut_clips_dir.join(entry.file_name());
+                std::fs::copy(entry.path(), &dest).map_err(to_command_error)?;
+            }
+        }
+    }
+    
+    Ok(capcut_dir.to_string_lossy().to_string())
+}
+
 pub fn run() {
     let _ = dotenvy::dotenv();
 
@@ -678,7 +738,8 @@ pub fn run() {
             set_selected_clip_count,
             render_flat_clip_for_candidate,
             delete_project,
-            rename_project
+            rename_project,
+            export_capcut_project
         ])
         .run(tauri::generate_context!())
         .expect("error while running AutoShorts");

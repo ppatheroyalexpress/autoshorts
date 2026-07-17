@@ -143,29 +143,45 @@ Avoid rambling setup, context-dependent references, and pure filler. Return up t
             }
         }))
         .send()
-        .await
-        .context("calling Gemini")?;
+        .await;
 
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(anyhow!("Gemini request failed ({status}): {body}"));
+    match response {
+        Ok(resp) => {
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                // Fallback to DeepSeek on error
+                if let Ok(deepseek_key) = std::env::var("DEEPSEEK_API_KEY") {
+                    eprintln!("Gemini request failed ({status}): {body}. Falling back to DeepSeek...");
+                    return detect_candidates_with_deepseek(transcript, &deepseek_key).await;
+                }
+                return Err(anyhow!("Gemini request failed ({status}): {body}"));
+            }
+
+            let res_body: GeminiResponse = resp.json().await.context("parsing Gemini response")?;
+            let text = res_body
+                .candidates
+                .first()
+                .and_then(|c| c.content.parts.first())
+                .and_then(|p| p.text.clone())
+                .ok_or_else(|| anyhow!("Gemini response did not include content text"))?;
+
+            let min_duration = if transcript.duration < 60.0 {
+                (transcript.duration * 0.5).max(5.0)
+            } else {
+                30.0
+            };
+            parse_candidate_json(&text, min_duration)
+        }
+        Err(e) => {
+            // Fallback to DeepSeek on network/timeout errors
+            if let Ok(deepseek_key) = std::env::var("DEEPSEEK_API_KEY") {
+                eprintln!("Gemini request failed: {}. Falling back to DeepSeek...", e);
+                return detect_candidates_with_deepseek(transcript, &deepseek_key).await;
+            }
+            Err(anyhow!("Gemini request failed: {}", e))
+        }
     }
-
-    let res_body: GeminiResponse = response.json().await.context("parsing Gemini response")?;
-    let text = res_body
-        .candidates
-        .first()
-        .and_then(|c| c.content.parts.first())
-        .and_then(|p| p.text.clone())
-        .ok_or_else(|| anyhow!("Gemini response did not include content text"))?;
-
-    let min_duration = if transcript.duration < 60.0 {
-        (transcript.duration * 0.5).max(5.0)
-    } else {
-        30.0
-    };
-    parse_candidate_json(&text, min_duration)
 }
 
 #[derive(Debug, Deserialize)]

@@ -146,11 +146,19 @@ pub fn whisper_cli_exists() -> bool {
 }
 
 pub fn whisper_python_exists() -> bool {
-    std::process::Command::new("python3")
-        .args(["-c", "import whisper"])
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false)
+    // Try python3 first (Unix), then python (Windows)
+    let python_commands = ["python3", "python", "py"];
+    for cmd in python_commands {
+        if std::process::Command::new(cmd)
+            .args(["-c", "import whisper"])
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn normalize_whisper_raw_json(raw: serde_json::Value) -> Result<NormalizedTranscript> {
@@ -322,13 +330,23 @@ if __name__ == "__main__":
         let output_json_path_str = output_json_path.to_string_lossy().to_string();
 
         tokio::task::spawn_blocking(move || {
-            let output = std::process::Command::new("python3")
+            // Find the correct Python command
+            let python_cmd = ["python3", "python", "py"]
+                .iter()
+                .find(|cmd| std::process::Command::new(*cmd)
+                    .arg("--version")
+                    .output()
+                    .map(|out| out.status.success())
+                    .unwrap_or(false))
+                .unwrap_or(&"python");
+
+            let output = std::process::Command::new(python_cmd)
                 .arg(&script_path_str)
                 .arg(&audio_path)
                 .arg(&output_json_path_str)
                 .arg("base") // default model size
                 .output()
-                .context("executing python3 transcribe.py")?;
+                .context("executing python transcribe.py")?;
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr).to_string();
